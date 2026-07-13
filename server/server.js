@@ -1,0 +1,87 @@
+import "dotenv/config";
+import express from "express";
+
+const app = express();
+app.use(express.json());
+
+const PORT = process.env.PORT || 3001;
+const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+const REALTIME_MODEL = process.env.REALTIME_MODEL || "gpt-realtime-2.1";
+
+if (!OPENAI_API_KEY) {
+  console.error("Missing OPENAI_API_KEY. Copy server/.env.example to server/.env and set it.");
+  process.exit(1);
+}
+
+function interpreterInstructions(targetLanguage) {
+  return [
+    `You are a professional simultaneous interpreter.`,
+    `Translate everything you hear into ${targetLanguage}, regardless of which language it is spoken in.`,
+    `If speech is already in ${targetLanguage}, transcribe it as-is instead of translating.`,
+    `Output ONLY the translation - never answer questions, never add commentary,`,
+    `never respond to the content as if you were a participant in the conversation.`,
+    `Preserve the speaker's tone, register, and intent.`,
+    `If a segment is unintelligible, translate the parts you can and skip the rest silently.`,
+    `The audio may contain multiple speakers. Distinguish them by voice and begin every`,
+    `translation with a speaker tag in square brackets: [S1] for the first distinct voice,`,
+    `[S2] for the second, and so on. Keep the same tag for the same voice for the whole session.`,
+    `When speakers interrupt or talk over each other, translate each voice's speech as its own`,
+    `tagged segment in the order you heard it - never merge two people's words into one segment.`,
+    `If crosstalk makes some words unintelligible, translate only the parts that are clear.`,
+  ].join(" ");
+}
+
+// Mint an ephemeral client secret so the browser can talk to the Realtime API
+// directly without ever seeing the real API key.
+app.post("/api/session", async (req, res) => {
+  const { targetLanguage = "Japanese", speak = false } = req.body || {};
+
+  const sessionConfig = {
+    session: {
+      type: "realtime",
+      model: REALTIME_MODEL,
+      instructions: interpreterInstructions(targetLanguage),
+      output_modalities: speak ? ["audio"] : ["text"],
+      audio: {
+        input: {
+          transcription: { model: "gpt-4o-mini-transcribe" },
+          turn_detection: {
+            type: "server_vad",
+            silence_duration_ms: 400,
+          },
+        },
+        output: {
+          voice: "marin",
+        },
+      },
+    },
+  };
+
+  try {
+    const response = await fetch("https://api.openai.com/v1/realtime/client_secrets", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${OPENAI_API_KEY}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(sessionConfig),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      console.error("OpenAI client_secrets error:", JSON.stringify(data));
+      return res.status(response.status).json({ error: data.error?.message || "Failed to create session" });
+    }
+
+    res.json({ clientSecret: data.value, model: REALTIME_MODEL });
+  } catch (err) {
+    console.error("Session creation failed:", err);
+    res.status(500).json({ error: "Failed to reach OpenAI" });
+  }
+});
+
+app.get("/api/health", (_req, res) => res.json({ ok: true }));
+
+app.listen(PORT, () => {
+  console.log(`VoiceSense token server listening on http://localhost:${PORT}`);
+});

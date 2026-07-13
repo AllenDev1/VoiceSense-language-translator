@@ -1,0 +1,8 @@
+# Secrets — never commit API keys
+.env
+*.env
+!.env.example
+
+node_modules/
+dist/
+*.log
