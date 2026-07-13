@@ -4,9 +4,9 @@ import type { EntryKind, SessionStatus } from './lib/realtime'
 import './App.css'
 
 const LANGUAGES = [
-  'Japanese', 'Spanish', 'French', 'German', 'Italian', 'Portuguese', 'Hindi',
-  'Nepali', 'Chinese (Mandarin)', 'Korean', 'Arabic', 'Russian',
-  'Vietnamese', 'Thai', 'Turkish', 'English',
+  'English', 'Japanese', 'Spanish', 'French', 'German', 'Italian', 'Portuguese',
+  'Hindi', 'Nepali', 'Chinese (Mandarin)', 'Korean', 'Arabic', 'Russian',
+  'Vietnamese', 'Thai', 'Turkish',
 ]
 
 interface Entry {
@@ -44,7 +44,7 @@ function Equalizer() {
 }
 
 function App() {
-  const [targetLanguage, setTargetLanguage] = useState('Japanese')
+  const [targetLanguage, setTargetLanguage] = useState('English')
   const [speak, setSpeak] = useState(false)
   const [status, setStatus] = useState<SessionStatus>('idle')
   const [statusDetail, setStatusDetail] = useState('')
@@ -178,6 +178,13 @@ function App() {
       </header>
 
       <div className="controls">
+        <div className="field">
+          <span className="field-label">From</span>
+          <span className="auto-detect">Auto-detect — any language</span>
+        </div>
+
+        <span className="direction-arrow" aria-hidden="true">→</span>
+
         <label className="field">
           <span className="field-label">Translate to</span>
           <span className="select-wrap">
@@ -244,8 +251,8 @@ function App() {
             <span className="empty-icon"><MicIcon size={26} /></span>
             <p className="empty-title">Ready when you are</p>
             <p className="empty-hint">
-              Pick a language and hit start. Everything said near your mic —
-              any language, any speaker — streams here as live {targetLanguage} captions.
+              Hit start and let people talk — Japanese, English, anything.
+              Every speaker gets translated into live {targetLanguage} captions here.
             </p>
           </div>
         )}
@@ -306,7 +313,13 @@ function App() {
 
       <footer>
         <span>Captions mode · {targetLanguage}</span>
-        <span>Powered by OpenAI Realtime</span>
+        <span>
+          A product of{' '}
+          <a href="https://fulesdesign.com/" target="_blank" rel="noreferrer">
+            フレスデザイン株式会社
+          </a>
+          {' '}· Powered by OpenAI Realtime
+        </span>
       </footer>
 
       <audio ref={audioRef} autoPlay />

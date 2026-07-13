@@ -34,7 +34,7 @@ function interpreterInstructions(targetLanguage) {
 // Mint an ephemeral client secret so the browser can talk to the Realtime API
 // directly without ever seeing the real API key.
 app.post("/api/session", async (req, res) => {
-  const { targetLanguage = "Japanese", speak = false } = req.body || {};
+  const { targetLanguage = "English", speak = false } = req.body || {};
 
   const sessionConfig = {
     session: {
