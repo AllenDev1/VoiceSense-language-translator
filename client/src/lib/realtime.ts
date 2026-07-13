@@ -3,6 +3,7 @@ export type SessionStatus = 'idle' | 'connecting' | 'live' | 'error'
 
 export interface StartOptions {
   targetLanguage: string
+  sourceLanguage?: string
   speak: boolean
   deviceId?: string
   onDelta: (id: string, kind: EntryKind, delta: string) => void
@@ -21,9 +22,23 @@ interface RealtimeEvent {
   error?: { message?: string }
 }
 
+// Proactively swap to a fresh session before OpenAI's max-session-length cuts
+// us off mid-meeting. Rotation waits for a pause in speech so no words are lost.
+const ROTATE_AFTER_MS = 20 * 60 * 1000
+const ROTATE_QUIET_LEVEL = 0.03
+const ROTATE_FORCE_AFTER_MS = 90 * 1000 // rotate even mid-speech if no pause shows up
+const MAX_RECONNECT_DELAY_MS = 10 * 1000
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
 /**
- * Manages one live translation session: mic capture, WebRTC connection to the
- * OpenAI Realtime API, and dispatching transcript events to the UI.
+ * Manages a long-lived translation session: mic capture, WebRTC connection to
+ * the OpenAI Realtime API, and dispatching transcript events to the UI.
+ *
+ * Built to survive a 2-hour meeting: if the connection drops it reconnects
+ * automatically with backoff, and it rotates to a fresh session every
+ * ~20 minutes (during a pause in speech) so OpenAI's session length limit is
+ * never hit and conversation context never snowballs cost.
  *
  * The real API key never reaches the browser — we ask our backend for a
  * short-lived client secret, then talk to OpenAI directly over WebRTC.
@@ -34,25 +49,23 @@ export class RealtimeTranslator {
   private audioEl: HTMLAudioElement
   private audioCtx: AudioContext | null = null
   private analyser: AnalyserNode | null = null
+  private opts: StartOptions | null = null
+  private stopping = false
+  private swappingConnection = false
+  private reconnectAttempts = 0
+  private rotateTimer: ReturnType<typeof setTimeout> | null = null
+  private quietWatch: ReturnType<typeof setInterval> | null = null
+  private forceRotateTimer: ReturnType<typeof setTimeout> | null = null
 
   constructor(audioEl: HTMLAudioElement) {
     this.audioEl = audioEl
   }
 
   async start(opts: StartOptions): Promise<void> {
+    this.opts = opts
+    this.stopping = false
     opts.onStatus('connecting')
     try {
-      const tokenRes = await fetch('/api/session', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ targetLanguage: opts.targetLanguage, speak: opts.speak }),
-      })
-      if (!tokenRes.ok) {
-        const err = await tokenRes.json().catch(() => ({ error: undefined }))
-        throw new Error(err.error || `Session request failed (${tokenRes.status})`)
-      }
-      const { clientSecret } = await tokenRes.json()
-
       this.mic = await navigator.mediaDevices.getUserMedia({
         audio: opts.deviceId ? { deviceId: { exact: opts.deviceId } } : true,
       })
@@ -65,47 +78,142 @@ export class RealtimeTranslator {
       this.analyser.fftSize = 256
       source.connect(this.analyser)
 
-      const pc = new RTCPeerConnection()
-      this.pc = pc
-
-      for (const track of this.mic.getTracks()) pc.addTrack(track, this.mic)
-      pc.ontrack = (e) => {
-        this.audioEl.srcObject = e.streams[0]
-      }
-      pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-          opts.onStatus('error', 'Connection lost')
-        }
-      }
-
-      const dc = pc.createDataChannel('oai-events')
-      dc.onopen = () => opts.onStatus('live')
-      dc.onmessage = (e) => {
-        try {
-          this.handleEvent(JSON.parse(e.data) as RealtimeEvent, opts)
-        } catch {
-          // ignore malformed events
-        }
-      }
-
-      const offer = await pc.createOffer()
-      await pc.setLocalDescription(offer)
-
-      const sdpRes = await fetch('https://api.openai.com/v1/realtime/calls', {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${clientSecret}`,
-          'Content-Type': 'application/sdp',
-        },
-        body: offer.sdp,
-      })
-      if (!sdpRes.ok) throw new Error(`WebRTC handshake failed (${sdpRes.status})`)
-      await pc.setRemoteDescription({ type: 'answer', sdp: await sdpRes.text() })
+      await this.connect()
     } catch (err) {
       this.stop()
       opts.onStatus('error', err instanceof Error ? err.message : String(err))
       throw err
     }
+  }
+
+  /** Open a WebRTC connection using the already-acquired mic stream. */
+  private async connect(): Promise<void> {
+    const opts = this.opts
+    if (!opts || !this.mic) throw new Error('Not started')
+
+    const tokenRes = await fetch('/api/session', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetLanguage: opts.targetLanguage,
+        sourceLanguage: opts.sourceLanguage || '',
+        speak: opts.speak,
+      }),
+    })
+    if (!tokenRes.ok) {
+      const err = await tokenRes.json().catch(() => ({ error: undefined }))
+      throw new Error(err.error || `Session request failed (${tokenRes.status})`)
+    }
+    const { clientSecret } = await tokenRes.json()
+
+    const pc = new RTCPeerConnection()
+    for (const track of this.mic.getTracks()) pc.addTrack(track, this.mic)
+    pc.ontrack = (e) => {
+      this.audioEl.srcObject = e.streams[0]
+    }
+    pc.onconnectionstatechange = () => {
+      if (pc !== this.pc || this.stopping || this.swappingConnection) return
+      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+        this.reconnect()
+      }
+    }
+
+    const dc = pc.createDataChannel('oai-events')
+    dc.onopen = () => {
+      this.reconnectAttempts = 0
+      opts.onStatus('live')
+      this.scheduleRotation()
+    }
+    dc.onclose = () => {
+      if (pc !== this.pc || this.stopping || this.swappingConnection) return
+      this.reconnect()
+    }
+    dc.onmessage = (e) => {
+      try {
+        this.handleEvent(JSON.parse(e.data) as RealtimeEvent, opts)
+      } catch {
+        // ignore malformed events
+      }
+    }
+
+    const offer = await pc.createOffer()
+    await pc.setLocalDescription(offer)
+
+    const sdpRes = await fetch('https://api.openai.com/v1/realtime/calls', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${clientSecret}`,
+        'Content-Type': 'application/sdp',
+      },
+      body: offer.sdp,
+    })
+    if (!sdpRes.ok) throw new Error(`WebRTC handshake failed (${sdpRes.status})`)
+    await pc.setRemoteDescription({ type: 'answer', sdp: await sdpRes.text() })
+
+    const old = this.pc
+    this.pc = pc
+    old?.close()
+  }
+
+  /** Reconnect after an unexpected drop, retrying with backoff until stopped. */
+  private async reconnect(): Promise<void> {
+    if (this.stopping || !this.opts) return
+    this.swappingConnection = true
+    this.clearRotationTimers()
+    this.opts.onStatus('live', 'Reconnecting…')
+    this.pc?.close()
+    this.pc = null
+
+    // Keep trying — during a meeting, giving up is the worst outcome.
+    for (;;) {
+      if (this.stopping) return
+      try {
+        await this.connect()
+        this.swappingConnection = false
+        return
+      } catch (err) {
+        this.reconnectAttempts += 1
+        const delay = Math.min(MAX_RECONNECT_DELAY_MS, 500 * 2 ** this.reconnectAttempts)
+        console.warn(`[VoiceSense] reconnect failed (attempt ${this.reconnectAttempts}), retrying in ${delay}ms`, err)
+        this.opts.onStatus('live', `Reconnecting… (attempt ${this.reconnectAttempts + 1})`)
+        await sleep(delay)
+      }
+    }
+  }
+
+  /** After ROTATE_AFTER_MS, swap to a fresh session at the next pause in speech. */
+  private scheduleRotation(): void {
+    this.clearRotationTimers()
+    this.rotateTimer = setTimeout(() => {
+      this.quietWatch = setInterval(() => {
+        if (this.getMicLevel() < ROTATE_QUIET_LEVEL) this.rotate()
+      }, 500)
+      this.forceRotateTimer = setTimeout(() => this.rotate(), ROTATE_FORCE_AFTER_MS)
+    }, ROTATE_AFTER_MS)
+  }
+
+  private clearRotationTimers(): void {
+    if (this.rotateTimer) clearTimeout(this.rotateTimer)
+    if (this.quietWatch) clearInterval(this.quietWatch)
+    if (this.forceRotateTimer) clearTimeout(this.forceRotateTimer)
+    this.rotateTimer = this.quietWatch = this.forceRotateTimer = null
+  }
+
+  /** Seamlessly swap to a fresh session (new pc replaces the old one). */
+  private async rotate(): Promise<void> {
+    if (this.stopping || this.swappingConnection) return
+    this.swappingConnection = true
+    this.clearRotationTimers()
+    console.debug('[VoiceSense] rotating to a fresh session')
+    try {
+      await this.connect() // connect() swaps this.pc and closes the old one
+    } catch (err) {
+      console.warn('[VoiceSense] rotation failed, falling back to reconnect', err)
+      this.swappingConnection = false
+      this.reconnect()
+      return
+    }
+    this.swappingConnection = false
   }
 
   /** Human-readable name of the microphone actually in use. */
@@ -182,6 +290,8 @@ export class RealtimeTranslator {
   }
 
   stop(): void {
+    this.stopping = true
+    this.clearRotationTimers()
     this.pc?.close()
     this.pc = null
     this.mic?.getTracks().forEach((t) => t.stop())

@@ -13,9 +13,19 @@ if (!OPENAI_API_KEY) {
   process.exit(1);
 }
 
-function interpreterInstructions(targetLanguage) {
+const LANGUAGE_CODES = {
+  English: "en", Japanese: "ja", Spanish: "es", French: "fr", German: "de",
+  Italian: "it", Portuguese: "pt", Hindi: "hi", Nepali: "ne",
+  "Chinese (Mandarin)": "zh", Korean: "ko", Arabic: "ar", Russian: "ru",
+  Vietnamese: "vi", Thai: "th", Turkish: "tr",
+};
+
+function interpreterInstructions(targetLanguage, sourceLanguage) {
   return [
     `You are a professional simultaneous interpreter.`,
+    sourceLanguage
+      ? `The speakers will primarily be speaking ${sourceLanguage}.`
+      : ``,
     `Translate everything you hear into ${targetLanguage}, regardless of which language it is spoken in.`,
     `If speech is already in ${targetLanguage}, transcribe it as-is instead of translating.`,
     `Output ONLY the translation - never answer questions, never add commentary,`,
@@ -34,17 +44,24 @@ function interpreterInstructions(targetLanguage) {
 // Mint an ephemeral client secret so the browser can talk to the Realtime API
 // directly without ever seeing the real API key.
 app.post("/api/session", async (req, res) => {
-  const { targetLanguage = "English", speak = false } = req.body || {};
+  const { targetLanguage = "English", sourceLanguage = "", speak = false } = req.body || {};
+
+  // Pinning the transcription language stops short utterances from being
+  // mis-detected as random languages.
+  const sourceCode = LANGUAGE_CODES[sourceLanguage];
 
   const sessionConfig = {
     session: {
       type: "realtime",
       model: REALTIME_MODEL,
-      instructions: interpreterInstructions(targetLanguage),
+      instructions: interpreterInstructions(targetLanguage, sourceCode ? sourceLanguage : ""),
       output_modalities: speak ? ["audio"] : ["text"],
       audio: {
         input: {
-          transcription: { model: "gpt-4o-mini-transcribe" },
+          transcription: {
+            model: "gpt-4o-transcribe",
+            ...(sourceCode ? { language: sourceCode } : {}),
+          },
           turn_detection: {
             type: "server_vad",
             silence_duration_ms: 400,

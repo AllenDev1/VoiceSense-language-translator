@@ -45,6 +45,7 @@ function Equalizer() {
 
 function App() {
   const [targetLanguage, setTargetLanguage] = useState('English')
+  const [sourceLanguage, setSourceLanguage] = useState('Japanese')
   const [speak, setSpeak] = useState(false)
   const [status, setStatus] = useState<SessionStatus>('idle')
   const [statusDetail, setStatusDetail] = useState('')
@@ -136,6 +137,7 @@ function App() {
     try {
       await translator.start({
         targetLanguage,
+        sourceLanguage,
         speak,
         deviceId: micId || undefined,
         onDelta: upsertDelta,
@@ -178,10 +180,21 @@ function App() {
       </header>
 
       <div className="controls">
-        <div className="field">
+        <label className="field">
           <span className="field-label">From</span>
-          <span className="auto-detect">Auto-detect — any language</span>
-        </div>
+          <span className="select-wrap">
+            <select
+              value={sourceLanguage}
+              onChange={(e) => setSourceLanguage(e.target.value)}
+              disabled={live}
+            >
+              <option value="">Auto-detect</option>
+              {LANGUAGES.map((lang) => (
+                <option key={lang} value={lang}>{lang}</option>
+              ))}
+            </select>
+          </span>
+        </label>
 
         <span className="direction-arrow" aria-hidden="true">→</span>
 
