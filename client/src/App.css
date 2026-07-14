@@ -492,8 +492,10 @@ h1 {
 
 .meter-area {
   position: sticky;
-  bottom: 0;
+  bottom: -20px;
   margin-top: auto;
+  padding: 8px 0;
+  background: var(--panel-solid);
   display: flex;
   flex-direction: column;
   gap: 8px;

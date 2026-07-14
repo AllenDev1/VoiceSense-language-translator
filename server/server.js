@@ -61,6 +61,8 @@ function interpreterInstructions(targetLanguage, sourceLanguage) {
     `When speakers interrupt or talk over each other, translate each voice's speech as its own`,
     `tagged segment in the order you heard it - never merge two people's words into one segment.`,
     `If crosstalk makes some words unintelligible, translate only the parts that are clear.`,
+    `Each time you are asked to respond, translate ONLY the speech you have not already translated.`,
+    `Never repeat or re-translate anything you have already output.`,
   ].join(" ");
 }
 
@@ -90,16 +92,20 @@ app.post("/api/session", async (req, res) => {
             model: "gpt-4o-transcribe",
             ...(sourceCode ? { language: sourceCode } : {}),
           },
-          // Semantic VAD detects utterance boundaries from speech content, not
-          // volume — robust for quiet speakers AND boosted/noisy rooms, where
-          // an energy threshold can get stuck permanently "hearing speech".
+          // Measured against a simulated 4-person meeting: semantic_vad only
+          // detected 4 of 10 utterances, server_vad detected all of them.
+          // Semantic detection is tuned for one person addressing an assistant,
+          // not for a room of people talking to each other.
           turn_detection: {
-            type: "semantic_vad",
-            eagerness: "high",
-            // Must be explicit: without it the model transcribes speech but
-            // never produces a translation response.
-            create_response: true,
-            interrupt_response: true,
+            type: "server_vad",
+            threshold: 0.4,
+            prefix_padding_ms: 300,
+            silence_duration_ms: 500,
+            // The client drives responses itself (one at a time, queued) so an
+            // utterance arriving while a translation is still generating is
+            // never refused with "active response in progress" and dropped.
+            create_response: false,
+            interrupt_response: false,
           },
         },
         output: {

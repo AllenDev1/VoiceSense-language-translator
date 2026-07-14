@@ -65,6 +65,10 @@ interface Managed {
   closed: boolean
   speechActive: boolean
   pendingResponses: number
+  /** A translation is currently generating — OpenAI allows only one at a time. */
+  responseActive: boolean
+  /** Utterances captured but not yet translated. */
+  queued: number
   graceTimer: ReturnType<typeof setTimeout> | null
 }
 
@@ -254,6 +258,8 @@ export class RealtimeTranslator {
         closed: false,
         speechActive: false,
         pendingResponses: 0,
+        responseActive: false,
+        queued: 0,
         graceTimer: null,
       }
       conn = c
@@ -426,10 +432,10 @@ export class RealtimeTranslator {
     if (this.isSafeBoundary()) this.switchover()
   }
 
-  /** Safe = nobody mid-sentence and no translation still streaming. */
+  /** Safe = nobody mid-sentence, nothing waiting to translate, nothing streaming. */
   private isSafeBoundary(): boolean {
     const c = this.active
-    return !!c && !c.speechActive && c.pendingResponses === 0
+    return !!c && !c.speechActive && c.pendingResponses === 0 && c.queued === 0
       && !!this.standby && !this.standby.closed
   }
 
@@ -508,6 +514,23 @@ export class RealtimeTranslator {
 
   // ---------- events ----------
 
+  /**
+   * Ask for the next translation, one at a time.
+   *
+   * OpenAI allows only one response in flight per conversation: a second
+   * request while one is generating is refused ("active response in progress")
+   * and that utterance is lost forever. In a meeting, people talk while the
+   * previous sentence is still being translated, so we queue instead of
+   * letting the server auto-respond.
+   */
+  private pump(conn: Managed): void {
+    if (conn.closed || conn.responseActive || conn.queued === 0) return
+    if (conn.dc.readyState !== 'open') return
+    conn.queued -= 1
+    conn.responseActive = true
+    conn.dc.send(JSON.stringify({ type: 'response.create' }))
+  }
+
   private handleEvent(conn: Managed, event: RealtimeEvent): void {
     if (this.stopping) return
     const opts = this.opts
@@ -528,8 +551,15 @@ export class RealtimeTranslator {
         if (isActive) opts.onStatus('live', 'Translating…')
         break
 
+      // An utterance was captured — queue a translation for it.
+      case 'input_audio_buffer.committed':
+        conn.queued += 1
+        this.pump(conn)
+        break
+
       case 'response.created':
         conn.pendingResponses += 1
+        conn.responseActive = true
         break
 
       // What the speaker actually said, transcribed as they speak
@@ -565,6 +595,7 @@ export class RealtimeTranslator {
       case 'response.done':
       case 'response.cancelled': {
         conn.pendingResponses = Math.max(0, conn.pendingResponses - 1)
+        conn.responseActive = false
         if (event.response?.status === 'failed') {
           console.error('[VoiceSense] response failed:', event)
           if (isActive) {
@@ -574,6 +605,7 @@ export class RealtimeTranslator {
         } else if (isActive) {
           opts.onStatus('live')
         }
+        this.pump(conn) // translate the next queued utterance
         break
       }
 
@@ -581,6 +613,9 @@ export class RealtimeTranslator {
       // If the session actually dies, the data channel close triggers recovery.
       case 'error':
         console.error('[VoiceSense] error event:', event)
+        // Unblock the queue: whatever we thought was in flight isn't anymore.
+        conn.responseActive = false
+        this.pump(conn)
         if (isActive) opts.onStatus('live', `⚠ ${event.error?.message || 'Error'}`)
         break
 

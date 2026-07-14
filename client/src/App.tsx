@@ -278,6 +278,32 @@ function App() {
             <p className="empty-hint">Start speaking and captions will appear instantly.</p>
           </div>
         )}
+        {entries.map((entry) => {
+          const { speaker, text } = entry.kind === 'translation'
+            ? parseSpeaker(entry.text)
+            : { speaker: null, text: entry.text }
+          const color = speaker ? AVATAR_COLORS[(speaker - 1) % AVATAR_COLORS.length] : undefined
+          return (
+            <div key={entry.id} className={`entry ${entry.kind} ${entry.final ? 'final' : 'partial'}`}>
+              {speaker && (
+                <span className="avatar" style={{ background: color }} title={`Speaker ${speaker}`}>
+                  {speaker}
+                </span>
+              )}
+              <div className="entry-body">
+                <span className="entry-label">
+                  {entry.kind === 'original'
+                    ? 'Heard'
+                    : speaker
+                      ? `Speaker ${speaker} · ${targetLanguage}`
+                      : targetLanguage}
+                </span>
+                <p>{text}</p>
+              </div>
+            </div>
+          )
+        })}
+
         {status === 'live' && (
           <div className="meter-area">
             {noAudio && (
@@ -315,31 +341,6 @@ function App() {
             </div>
           </div>
         )}
-        {entries.map((entry) => {
-          const { speaker, text } = entry.kind === 'translation'
-            ? parseSpeaker(entry.text)
-            : { speaker: null, text: entry.text }
-          const color = speaker ? AVATAR_COLORS[(speaker - 1) % AVATAR_COLORS.length] : undefined
-          return (
-            <div key={entry.id} className={`entry ${entry.kind} ${entry.final ? 'final' : 'partial'}`}>
-              {speaker && (
-                <span className="avatar" style={{ background: color }} title={`Speaker ${speaker}`}>
-                  {speaker}
-                </span>
-              )}
-              <div className="entry-body">
-                <span className="entry-label">
-                  {entry.kind === 'original'
-                    ? 'Heard'
-                    : speaker
-                      ? `Speaker ${speaker} · ${targetLanguage}`
-                      : targetLanguage}
-                </span>
-                <p>{text}</p>
-              </div>
-            </div>
-          )
-        })}
       </div>
 
       <footer>

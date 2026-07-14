@@ -10,6 +10,15 @@ class MockDataChannel {
   onclose: (() => void) | null = null
   onerror: (() => void) | null = null
   onmessage: ((e: { data: string }) => void) | null = null
+  sent: Array<Record<string, unknown>> = []
+
+  send(raw: string) {
+    this.sent.push(JSON.parse(raw))
+  }
+  /** Number of response.create requests this channel has issued. */
+  get responseCreates() {
+    return this.sent.filter((m) => m.type === 'response.create').length
+  }
 
   open() {
     this.readyState = 'open'
@@ -434,6 +443,63 @@ describe('RealtimeTranslator lifecycle', () => {
     // The UI never left live after the initial connect
     expect(h.statuses.slice(1).every((s) => s.status === 'live')).toBe(true)
     expect(navigator.mediaDevices.getUserMedia).toHaveBeenCalledTimes(1)
+    h.translator.stop()
+  })
+
+  it('requests one translation per utterance, never more than one at a time', async () => {
+    const h = makeHarness()
+    await h.start()
+    const dc = activePc().dc
+
+    // Three people talk in quick succession while the first translation is
+    // still generating — the case that silently dropped utterances before.
+    dc.emit({ type: 'input_audio_buffer.committed' })
+    expect(dc.responseCreates).toBe(1) // first one goes out immediately
+    dc.emit({ type: 'response.created' })
+
+    dc.emit({ type: 'input_audio_buffer.committed' })
+    dc.emit({ type: 'input_audio_buffer.committed' })
+    expect(dc.responseCreates).toBe(1) // queued, not fired — one at a time
+
+    dc.emit({ type: 'response.done', response: { status: 'completed' } })
+    expect(dc.responseCreates).toBe(2)
+    dc.emit({ type: 'response.created' })
+    dc.emit({ type: 'response.done', response: { status: 'completed' } })
+    expect(dc.responseCreates).toBe(3) // every utterance eventually translated
+
+    h.translator.stop()
+  })
+
+  it('an error unblocks the queue instead of stalling the session', async () => {
+    const h = makeHarness()
+    await h.start()
+    const dc = activePc().dc
+
+    dc.emit({ type: 'input_audio_buffer.committed' })
+    dc.emit({ type: 'response.created' })
+    dc.emit({ type: 'input_audio_buffer.committed' })
+    expect(dc.responseCreates).toBe(1)
+
+    // The in-flight response errors out — the queued utterance must still go.
+    dc.emit({ type: 'error', error: { message: 'transient' } })
+    expect(dc.responseCreates).toBe(2)
+    expect(h.statuses.at(-1)?.status).toBe('live') // and we stay live
+    h.translator.stop()
+  })
+
+  it('rotation waits for queued utterances to be translated', async () => {
+    const h = makeHarness()
+    await h.start()
+    const first = activePc()
+    first.dc.emit({ type: 'input_audio_buffer.committed' }) // queued work outstanding
+    first.dc.emit({ type: 'response.created' })
+
+    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.rotatePrepareMs + 5_000)
+    expect(first.closed).toBe(false) // must not rotate mid-translation
+
+    first.dc.emit({ type: 'response.done', response: { status: 'completed' } })
+    await vi.advanceTimersByTimeAsync(DEFAULT_TIMING.safePollMs * 3 + DEFAULT_TIMING.drainMs + 500)
+    expect(first.closed).toBe(true)
     h.translator.stop()
   })
 
