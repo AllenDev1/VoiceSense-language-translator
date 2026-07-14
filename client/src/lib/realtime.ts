@@ -11,6 +11,36 @@ export interface StartOptions {
   onStatus: (status: SessionStatus, detail?: string) => void
 }
 
+export interface TimingConfig {
+  /** When to start preparing a standby session (from connection creation). */
+  rotatePrepareMs: number
+  /** Hard deadline to switch even mid-speech (OpenAI cuts sessions at 60 min). */
+  rotateForceMs: number
+  /** How long the old connection stays open after a switch to drain trailing events. */
+  drainMs: number
+  /** How often to check for a safe sentence boundary once standby is ready. */
+  safePollMs: number
+  /** Grace period before treating a 'disconnected' peer connection as dead. */
+  disconnectGraceMs: number
+  /** Max time to wait for a new connection to become fully operational. */
+  connectTimeoutMs: number
+  /** Cap for reconnect backoff. */
+  maxReconnectDelayMs: number
+  /** Retry interval when standby creation fails while the old session is healthy. */
+  standbyRetryMs: number
+}
+
+export const DEFAULT_TIMING: TimingConfig = {
+  rotatePrepareMs: 50 * 60_000,
+  rotateForceMs: 57 * 60_000,
+  drainMs: 5_000,
+  safePollMs: 250,
+  disconnectGraceMs: 3_000,
+  connectTimeoutMs: 15_000,
+  maxReconnectDelayMs: 10_000,
+  standbyRetryMs: 30_000,
+}
+
 interface RealtimeEvent {
   type: string
   item_id?: string
@@ -22,43 +52,67 @@ interface RealtimeEvent {
   error?: { message?: string }
 }
 
-// Proactively swap to a fresh session before OpenAI's max-session-length cuts
-// us off mid-meeting. Rotation waits for a pause in speech so no words are lost.
-const ROTATE_AFTER_MS = 20 * 60 * 1000
-const ROTATE_QUIET_LEVEL = 0.03
-const ROTATE_FORCE_AFTER_MS = 90 * 1000 // rotate even mid-speech if no pause shows up
-const MAX_RECONNECT_DELAY_MS = 10 * 1000
+/** One WebRTC connection to OpenAI, tracked with everything needed to manage it. */
+interface Managed {
+  id: number
+  pc: RTCPeerConnection
+  dc: RTCDataChannel
+  track: MediaStreamTrack
+  abort: AbortController
+  createdAt: number
+  closed: boolean
+  speechActive: boolean
+  pendingResponses: number
+  graceTimer: ReturnType<typeof setTimeout> | null
+}
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /**
- * Manages a long-lived translation session: mic capture, WebRTC connection to
- * the OpenAI Realtime API, and dispatching transcript events to the UI.
+ * Keeps VoiceSense continuously connected from Start to Stop.
  *
- * Built to survive a 2-hour meeting: if the connection drops it reconnects
- * automatically with backoff, and it rotates to a fresh session every
- * ~20 minutes (during a pause in speech) so OpenAI's session length limit is
- * never hit and conversation context never snowballs cost.
+ * OpenAI Realtime sessions have a maximum duration, so a long meeting can
+ * never be a single session. This class hides that: it opens a muted standby
+ * connection before the limit, waits for a real sentence boundary (speech
+ * stopped AND no translation still streaming), then swaps the microphone from
+ * the old connection to the new one — make-before-break. The old connection
+ * drains its trailing events and closes. The UI stays "Live" throughout.
  *
- * The real API key never reaches the browser — we ask our backend for a
- * short-lived client secret, then talk to OpenAI directly over WebRTC.
+ * Unexpected drops reconnect with backoff, forever, until stop() — which is
+ * authoritative: it aborts in-flight work and late callbacks are ignored.
+ *
+ * The real API key never reaches the browser — the backend mints short-lived
+ * client secrets and the browser talks to OpenAI directly over WebRTC.
  */
 export class RealtimeTranslator {
-  private pc: RTCPeerConnection | null = null
+  private audioEl: { srcObject: MediaProvider | null }
+  private timing: TimingConfig
+
+  private opts: StartOptions | null = null
   private mic: MediaStream | null = null
-  private audioEl: HTMLAudioElement
   private audioCtx: AudioContext | null = null
   private analyser: AnalyserNode | null = null
-  private opts: StartOptions | null = null
-  private stopping = false
-  private swappingConnection = false
-  private reconnectAttempts = 0
-  private rotateTimer: ReturnType<typeof setTimeout> | null = null
-  private quietWatch: ReturnType<typeof setInterval> | null = null
-  private forceRotateTimer: ReturnType<typeof setTimeout> | null = null
 
-  constructor(audioEl: HTMLAudioElement) {
+  private active: Managed | null = null
+  private standby: Managed | null = null
+  private connCounter = 0
+  private stopping = false
+  private reconnecting = false
+
+  private rotateTimer: ReturnType<typeof setTimeout> | null = null
+  private forceTimer: ReturnType<typeof setTimeout> | null = null
+  private safePoll: ReturnType<typeof setInterval> | null = null
+  private standbyRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private drainTimers = new Set<ReturnType<typeof setTimeout>>()
+  private pendingAborts = new Set<AbortController>()
+
+  // Continuity handed to each replacement session
+  private recentFinals: string[] = []
+  private speakersSeen = new Set<number>()
+
+  constructor(audioEl: { srcObject: MediaProvider | null }, timing?: Partial<TimingConfig>) {
     this.audioEl = audioEl
+    this.timing = { ...DEFAULT_TIMING, ...timing }
   }
 
   async start(opts: StartOptions): Promise<void> {
@@ -69,6 +123,8 @@ export class RealtimeTranslator {
       this.mic = await navigator.mediaDevices.getUserMedia({
         audio: opts.deviceId ? { deviceId: { exact: opts.deviceId } } : true,
       })
+      const baseTrack = this.mic.getAudioTracks()[0]
+      if (baseTrack) baseTrack.onended = () => this.handleMicEnded()
 
       // Tap the mic stream with an analyser so the UI can show a real level
       // meter — the fastest way to spot "wrong input device" problems.
@@ -78,7 +134,9 @@ export class RealtimeTranslator {
       this.analyser.fftSize = 256
       source.connect(this.analyser)
 
-      await this.connect()
+      this.active = await this.openConnection(true)
+      opts.onStatus('live')
+      this.scheduleRotation()
     } catch (err) {
       this.stop()
       opts.onStatus('error', err instanceof Error ? err.message : String(err))
@@ -86,134 +144,303 @@ export class RealtimeTranslator {
     }
   }
 
-  /** Open a WebRTC connection using the already-acquired mic stream. */
-  private async connect(): Promise<void> {
+  /**
+   * Open one fully-operational connection: token minted, WebRTC negotiated,
+   * data channel open. Does not resolve before the connection is usable.
+   */
+  private async openConnection(inputEnabled: boolean): Promise<Managed> {
     const opts = this.opts
-    if (!opts || !this.mic) throw new Error('Not started')
+    const baseTrack = this.mic?.getAudioTracks()[0]
+    if (!opts || !baseTrack) throw new Error('Not started')
 
-    const tokenRes = await fetch('/api/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
+    const abort = new AbortController()
+    this.pendingAborts.add(abort)
+    const id = ++this.connCounter
+    let conn: Managed | null = null
+
+    try {
+      const body: Record<string, unknown> = {
         targetLanguage: opts.targetLanguage,
         sourceLanguage: opts.sourceLanguage || '',
         speak: opts.speak,
-      }),
-    })
-    if (!tokenRes.ok) {
-      const err = await tokenRes.json().catch(() => ({ error: undefined }))
-      throw new Error(err.error || `Session request failed (${tokenRes.status})`)
-    }
-    const { clientSecret } = await tokenRes.json()
-
-    const pc = new RTCPeerConnection()
-    for (const track of this.mic.getTracks()) pc.addTrack(track, this.mic)
-    pc.ontrack = (e) => {
-      this.audioEl.srcObject = e.streams[0]
-    }
-    pc.onconnectionstatechange = () => {
-      if (pc !== this.pc || this.stopping || this.swappingConnection) return
-      if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        this.reconnect()
       }
-    }
+      if (this.recentFinals.length || this.speakersSeen.size) {
+        body.context = {
+          speakers: [...this.speakersSeen].sort((a, b) => a - b),
+          recent: this.recentFinals.slice(-6),
+        }
+      }
 
-    const dc = pc.createDataChannel('oai-events')
-    dc.onopen = () => {
-      this.reconnectAttempts = 0
-      opts.onStatus('live')
-      this.scheduleRotation()
+      const tokenRes = await fetch('/api/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: abort.signal,
+      })
+      if (!tokenRes.ok) {
+        const err = await tokenRes.json().catch(() => ({ error: undefined }))
+        throw new Error(err.error || `Session request failed (${tokenRes.status})`)
+      }
+      const { clientSecret } = await tokenRes.json()
+      if (this.stopping) throw new Error('Stopped')
+
+      // Each connection gets its own clone of the mic track so input can be
+      // enabled/disabled per connection during handoff.
+      const track = baseTrack.clone()
+      track.enabled = inputEnabled
+
+      const pc = new RTCPeerConnection()
+      pc.addTrack(track, new MediaStream([track]))
+      pc.ontrack = (e) => {
+        if (!this.stopping) this.audioEl.srcObject = e.streams[0]
+      }
+
+      const dc = pc.createDataChannel('oai-events')
+      const c: Managed = {
+        id, pc, dc, track, abort,
+        createdAt: Date.now(),
+        closed: false,
+        speechActive: false,
+        pendingResponses: 0,
+        graceTimer: null,
+      }
+      conn = c
+
+      pc.onconnectionstatechange = () => this.onPcState(c)
+      dc.onclose = () => this.onConnLost(c)
+      dc.onerror = () => this.onConnLost(c)
+      dc.onmessage = (e) => {
+        try {
+          this.handleEvent(c, JSON.parse(e.data) as RealtimeEvent)
+        } catch {
+          // ignore malformed events
+        }
+      }
+
+      const dcOpen = new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(
+          () => reject(new Error('Connection timed out')),
+          this.timing.connectTimeoutMs,
+        )
+        dc.onopen = () => {
+          clearTimeout(timeout)
+          resolve()
+        }
+        abort.signal.addEventListener('abort', () => {
+          clearTimeout(timeout)
+          reject(new Error('Aborted'))
+        })
+      })
+      // If an earlier step throws, dcOpen may reject unobserved — keep it handled.
+      dcOpen.catch(() => {})
+
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+
+      const sdpRes = await fetch('https://api.openai.com/v1/realtime/calls', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${clientSecret}`,
+          'Content-Type': 'application/sdp',
+        },
+        body: offer.sdp,
+        signal: abort.signal,
+      })
+      if (!sdpRes.ok) throw new Error(`WebRTC handshake failed (${sdpRes.status})`)
+      await pc.setRemoteDescription({ type: 'answer', sdp: await sdpRes.text() })
+
+      await dcOpen
+      if (this.stopping) throw new Error('Stopped')
+      return c
+    } catch (err) {
+      if (conn) this.closeConn(conn)
+      throw err
+    } finally {
+      this.pendingAborts.delete(abort)
     }
-    dc.onclose = () => {
-      if (pc !== this.pc || this.stopping || this.swappingConnection) return
+  }
+
+  private closeConn(conn: Managed): void {
+    if (conn.closed) return
+    conn.closed = true
+    if (conn.graceTimer) clearTimeout(conn.graceTimer)
+    conn.abort.abort()
+    try { conn.dc.close() } catch { /* already closed */ }
+    try { conn.pc.close() } catch { /* already closed */ }
+    conn.track.stop()
+  }
+
+  private onPcState(conn: Managed): void {
+    if (conn.closed || this.stopping) return
+    const state = conn.pc.connectionState
+    if (state === 'failed') {
+      this.onConnLost(conn)
+    } else if (state === 'disconnected') {
+      // Transient network wobble gets a grace period; reconnect only if it persists.
+      if (conn.graceTimer) clearTimeout(conn.graceTimer)
+      conn.graceTimer = setTimeout(() => {
+        if (!conn.closed && !this.stopping && conn.pc.connectionState === 'disconnected') {
+          this.onConnLost(conn)
+        }
+      }, this.timing.disconnectGraceMs)
+    } else if (state === 'connected' && conn.graceTimer) {
+      clearTimeout(conn.graceTimer)
+      conn.graceTimer = null
+    }
+  }
+
+  /** A connection died unexpectedly. Recover based on its role. */
+  private onConnLost(conn: Managed): void {
+    if (conn.closed || this.stopping) return
+    if (conn === this.active) {
       this.reconnect()
-    }
-    dc.onmessage = (e) => {
-      try {
-        this.handleEvent(JSON.parse(e.data) as RealtimeEvent, opts)
-      } catch {
-        // ignore malformed events
+    } else if (conn === this.standby) {
+      // Standby died while old session is still healthy — retry standby later.
+      this.closeConn(conn)
+      this.standby = null
+      this.clearRotationChecks()
+      if (!this.standbyRetryTimer) {
+        this.standbyRetryTimer = setTimeout(() => {
+          this.standbyRetryTimer = null
+          this.prepareRotation()
+        }, this.timing.standbyRetryMs)
       }
+    } else {
+      this.closeConn(conn) // already-replaced connection; just make sure it's dead
     }
-
-    const offer = await pc.createOffer()
-    await pc.setLocalDescription(offer)
-
-    const sdpRes = await fetch('https://api.openai.com/v1/realtime/calls', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${clientSecret}`,
-        'Content-Type': 'application/sdp',
-      },
-      body: offer.sdp,
-    })
-    if (!sdpRes.ok) throw new Error(`WebRTC handshake failed (${sdpRes.status})`)
-    await pc.setRemoteDescription({ type: 'answer', sdp: await sdpRes.text() })
-
-    const old = this.pc
-    this.pc = pc
-    old?.close()
   }
 
   /** Reconnect after an unexpected drop, retrying with backoff until stopped. */
   private async reconnect(): Promise<void> {
-    if (this.stopping || !this.opts) return
-    this.swappingConnection = true
-    this.clearRotationTimers()
+    if (this.reconnecting || this.stopping || !this.opts) return
+    this.reconnecting = true
+    this.clearRotationState()
+    if (this.active) { this.closeConn(this.active); this.active = null }
+    if (this.standby) { this.closeConn(this.standby); this.standby = null }
     this.opts.onStatus('live', 'Reconnecting…')
-    this.pc?.close()
-    this.pc = null
 
-    // Keep trying — during a meeting, giving up is the worst outcome.
-    for (;;) {
-      if (this.stopping) return
+    let attempt = 0
+    while (!this.stopping) {
       try {
-        await this.connect()
-        this.swappingConnection = false
+        const conn = await this.openConnection(true)
+        this.active = conn
+        this.reconnecting = false
+        this.opts.onStatus('live')
+        this.scheduleRotation()
         return
       } catch (err) {
-        this.reconnectAttempts += 1
-        const delay = Math.min(MAX_RECONNECT_DELAY_MS, 500 * 2 ** this.reconnectAttempts)
-        console.warn(`[VoiceSense] reconnect failed (attempt ${this.reconnectAttempts}), retrying in ${delay}ms`, err)
-        this.opts.onStatus('live', `Reconnecting… (attempt ${this.reconnectAttempts + 1})`)
+        if (this.stopping) break
+        attempt += 1
+        const delay = Math.min(this.timing.maxReconnectDelayMs, 500 * 2 ** attempt)
+        console.warn(`[VoiceSense] reconnect attempt ${attempt} failed, retrying in ${delay}ms`, err)
+        this.opts.onStatus('live', `Reconnecting… (attempt ${attempt + 1})`)
         await sleep(delay)
       }
     }
+    this.reconnecting = false
   }
 
-  /** After ROTATE_AFTER_MS, swap to a fresh session at the next pause in speech. */
+  // ---------- planned rotation (make-before-break) ----------
+
   private scheduleRotation(): void {
-    this.clearRotationTimers()
-    this.rotateTimer = setTimeout(() => {
-      this.quietWatch = setInterval(() => {
-        if (this.getMicLevel() < ROTATE_QUIET_LEVEL) this.rotate()
-      }, 500)
-      this.forceRotateTimer = setTimeout(() => this.rotate(), ROTATE_FORCE_AFTER_MS)
-    }, ROTATE_AFTER_MS)
+    this.clearRotationState()
+    this.rotateTimer = setTimeout(() => this.prepareRotation(), this.timing.rotatePrepareMs)
   }
 
-  private clearRotationTimers(): void {
-    if (this.rotateTimer) clearTimeout(this.rotateTimer)
-    if (this.quietWatch) clearInterval(this.quietWatch)
-    if (this.forceRotateTimer) clearTimeout(this.forceRotateTimer)
-    this.rotateTimer = this.quietWatch = this.forceRotateTimer = null
-  }
-
-  /** Seamlessly swap to a fresh session (new pc replaces the old one). */
-  private async rotate(): Promise<void> {
-    if (this.stopping || this.swappingConnection) return
-    this.swappingConnection = true
-    this.clearRotationTimers()
-    console.debug('[VoiceSense] rotating to a fresh session')
+  /** Build the standby session, then wait for a safe boundary to switch. */
+  private async prepareRotation(): Promise<void> {
+    if (this.stopping || this.reconnecting || !this.active || this.standby) return
     try {
-      await this.connect() // connect() swaps this.pc and closes the old one
+      this.standby = await this.openConnection(false)
     } catch (err) {
-      console.warn('[VoiceSense] rotation failed, falling back to reconnect', err)
-      this.swappingConnection = false
-      this.reconnect()
+      if (this.stopping) return
+      console.warn('[VoiceSense] standby session failed, will retry', err)
+      if (!this.standbyRetryTimer) {
+        this.standbyRetryTimer = setTimeout(() => {
+          this.standbyRetryTimer = null
+          this.prepareRotation()
+        }, this.timing.standbyRetryMs)
+      }
       return
     }
-    this.swappingConnection = false
+    if (this.stopping || !this.active) return
+
+    // Switch at a real sentence boundary; force before OpenAI's hard cutoff.
+    const deadline = this.active.createdAt + this.timing.rotateForceMs
+    this.forceTimer = setTimeout(() => this.switchover(), Math.max(0, deadline - Date.now()))
+    this.safePoll = setInterval(() => {
+      if (this.isSafeBoundary()) this.switchover()
+    }, this.timing.safePollMs)
+    if (this.isSafeBoundary()) this.switchover()
+  }
+
+  /** Safe = nobody mid-sentence and no translation still streaming. */
+  private isSafeBoundary(): boolean {
+    const c = this.active
+    return !!c && !c.speechActive && c.pendingResponses === 0
+      && !!this.standby && !this.standby.closed
+  }
+
+  /** Swap mic input from the old connection to the ready standby. */
+  private switchover(): void {
+    if (this.stopping) return
+    const next = this.standby
+    if (!next || next.closed) {
+      this.clearRotationChecks()
+      return
+    }
+    this.clearRotationState()
+    const old = this.active
+    this.standby = null
+    this.active = next
+    next.track.enabled = true
+    if (old) {
+      old.track.enabled = false
+      // Old session drains trailing transcript/translation events, then closes.
+      const t = setTimeout(() => {
+        this.drainTimers.delete(t)
+        this.closeConn(old)
+      }, this.timing.drainMs)
+      this.drainTimers.add(t)
+    }
+    console.debug(`[VoiceSense] session renewed (connection ${next.id})`)
+    this.scheduleRotation()
+  }
+
+  private clearRotationChecks(): void {
+    if (this.forceTimer) clearTimeout(this.forceTimer)
+    if (this.safePoll) clearInterval(this.safePoll)
+    this.forceTimer = null
+    this.safePoll = null
+  }
+
+  private clearRotationState(): void {
+    this.clearRotationChecks()
+    if (this.rotateTimer) clearTimeout(this.rotateTimer)
+    if (this.standbyRetryTimer) clearTimeout(this.standbyRetryTimer)
+    this.rotateTimer = null
+    this.standbyRetryTimer = null
+  }
+
+  // ---------- mic ----------
+
+  /** The mic track ended (device unplugged, OS revoked) — reacquire and rebuild. */
+  private async handleMicEnded(): Promise<void> {
+    if (this.stopping || !this.opts) return
+    this.opts.onStatus('live', 'Microphone lost — recovering…')
+    try {
+      this.mic = await navigator.mediaDevices.getUserMedia({
+        audio: this.opts.deviceId ? { deviceId: { exact: this.opts.deviceId } } : true,
+      })
+      const baseTrack = this.mic.getAudioTracks()[0]
+      if (baseTrack) baseTrack.onended = () => this.handleMicEnded()
+      if (this.audioCtx && this.analyser) {
+        this.audioCtx.createMediaStreamSource(this.mic).connect(this.analyser)
+      }
+      this.reconnect()
+    } catch {
+      this.opts.onStatus('error', 'Microphone unavailable — check the device and restart')
+    }
   }
 
   /** Human-readable name of the microphone actually in use. */
@@ -234,24 +461,38 @@ export class RealtimeTranslator {
     return max / 128
   }
 
-  private handleEvent(event: RealtimeEvent, opts: StartOptions) {
-    console.debug('[VoiceSense]', event.type, event)
+  // ---------- events ----------
+
+  private handleEvent(conn: Managed, event: RealtimeEvent): void {
+    if (this.stopping) return
+    const opts = this.opts
+    if (!opts) return
+    const isActive = conn === this.active
+    // Scope IDs by connection so captions from an old (draining) session and
+    // the new one can never collide.
+    const scope = (id: string) => `g${conn.id}_${id}`
 
     switch (event.type) {
-      // Voice activity detection — surfaced so the UI can show the pipeline working
+      // Real speech state — drives safe-boundary detection for rotation
       case 'input_audio_buffer.speech_started':
-        opts.onStatus('live', 'Hearing speech…')
+        conn.speechActive = true
+        if (isActive) opts.onStatus('live', 'Hearing speech…')
         break
       case 'input_audio_buffer.speech_stopped':
-        opts.onStatus('live', 'Translating…')
+        conn.speechActive = false
+        if (isActive) opts.onStatus('live', 'Translating…')
+        break
+
+      case 'response.created':
+        conn.pendingResponses += 1
         break
 
       // What the speaker actually said, transcribed as they speak
       case 'conversation.item.input_audio_transcription.delta':
-        if (event.item_id) opts.onDelta(`in_${event.item_id}`, 'original', event.delta ?? '')
+        if (event.item_id) opts.onDelta(scope(`in_${event.item_id}`), 'original', event.delta ?? '')
         break
       case 'conversation.item.input_audio_transcription.completed':
-        if (event.item_id) opts.onFinal(`in_${event.item_id}`, 'original', event.transcript)
+        if (event.item_id) opts.onFinal(scope(`in_${event.item_id}`), 'original', event.transcript)
         break
 
       // The translation, streamed token by token (text mode or audio transcript)
@@ -259,42 +500,72 @@ export class RealtimeTranslator {
       case 'response.text.delta':
       case 'response.output_audio_transcript.delta':
       case 'response.audio_transcript.delta':
-        if (event.response_id) opts.onDelta(`out_${event.response_id}`, 'translation', event.delta ?? '')
+        if (event.response_id) opts.onDelta(scope(`out_${event.response_id}`), 'translation', event.delta ?? '')
         break
       case 'response.output_text.done':
       case 'response.text.done':
-        if (event.response_id) opts.onFinal(`out_${event.response_id}`, 'translation', event.text)
+        if (event.response_id) {
+          opts.onFinal(scope(`out_${event.response_id}`), 'translation', event.text)
+          this.recordFinal(event.text)
+        }
         break
       case 'response.output_audio_transcript.done':
       case 'response.audio_transcript.done':
-        if (event.response_id) opts.onFinal(`out_${event.response_id}`, 'translation', event.transcript)
+        if (event.response_id) {
+          opts.onFinal(scope(`out_${event.response_id}`), 'translation', event.transcript)
+          this.recordFinal(event.transcript)
+        }
         break
 
-      case 'response.done': {
-        const status = event.response?.status
-        if (status === 'failed') {
-          const msg = event.response?.status_details?.error?.message || 'Response failed'
+      case 'response.done':
+      case 'response.cancelled': {
+        conn.pendingResponses = Math.max(0, conn.pendingResponses - 1)
+        if (event.response?.status === 'failed') {
           console.error('[VoiceSense] response failed:', event)
-          opts.onStatus('live', `⚠ ${msg}`)
-        } else {
+          if (isActive) {
+            const msg = event.response?.status_details?.error?.message || 'Response failed'
+            opts.onStatus('live', `⚠ ${msg}`)
+          }
+        } else if (isActive) {
           opts.onStatus('live')
         }
         break
       }
 
+      // OpenAI error events are often non-fatal — surface them but stay live.
+      // If the session actually dies, the data channel close triggers recovery.
       case 'error':
         console.error('[VoiceSense] error event:', event)
-        opts.onStatus('error', event.error?.message)
+        if (isActive) opts.onStatus('live', `⚠ ${event.error?.message || 'Error'}`)
         break
+
+      default:
+        console.debug('[VoiceSense]', event.type, event)
     }
   }
 
+  /** Remember finalized translations + speaker tags for session continuity. */
+  private recordFinal(text?: string): void {
+    if (!text) return
+    const m = text.match(/^\s*\[S(\d+)\]/)
+    if (m) this.speakersSeen.add(Number(m[1]))
+    this.recentFinals.push(text.slice(0, 200))
+    if (this.recentFinals.length > 6) this.recentFinals.shift()
+  }
+
+  // ---------- stop ----------
+
+  /** Authoritative shutdown: after this, nothing can reconnect. */
   stop(): void {
     this.stopping = true
-    this.clearRotationTimers()
-    this.pc?.close()
-    this.pc = null
-    this.mic?.getTracks().forEach((t) => t.stop())
+    this.clearRotationState()
+    for (const t of this.drainTimers) clearTimeout(t)
+    this.drainTimers.clear()
+    for (const a of this.pendingAborts) a.abort()
+    this.pendingAborts.clear()
+    if (this.active) { this.closeConn(this.active); this.active = null }
+    if (this.standby) { this.closeConn(this.standby); this.standby = null }
+    this.mic?.getTracks().forEach((t) => { t.onended = null; t.stop() })
     this.mic = null
     this.audioCtx?.close().catch(() => {})
     this.audioCtx = null

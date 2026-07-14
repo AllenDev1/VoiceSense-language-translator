@@ -20,6 +20,29 @@ const LANGUAGE_CODES = {
   Vietnamese: "vi", Thai: "th", Turkish: "tr",
 };
 
+// Compact continuity carried across session renewals so a replacement session
+// keeps speaker numbering and picks up the conversation naturally.
+function continuityInstructions(context) {
+  if (!context || typeof context !== "object") return "";
+  const parts = [];
+  const speakers = Array.isArray(context.speakers)
+    ? context.speakers.filter((n) => Number.isInteger(n) && n > 0 && n < 100).slice(0, 12)
+    : [];
+  if (speakers.length) {
+    parts.push(
+      `Speaker tags ${speakers.map((n) => `[S${n}]`).join(", ")} were already assigned earlier in this meeting.`,
+      `Keep numbering consistent with those voices where possible, and give any new voice the next unused number.`,
+    );
+  }
+  const recent = Array.isArray(context.recent)
+    ? context.recent.filter((s) => typeof s === "string").slice(-6).map((s) => s.slice(0, 200))
+    : [];
+  if (recent.length) {
+    parts.push(`For continuity, the most recent translated lines were: ${recent.join(" | ")}`);
+  }
+  return parts.join(" ");
+}
+
 function interpreterInstructions(targetLanguage, sourceLanguage) {
   return [
     `You are a professional simultaneous interpreter.`,
@@ -44,17 +67,22 @@ function interpreterInstructions(targetLanguage, sourceLanguage) {
 // Mint an ephemeral client secret so the browser can talk to the Realtime API
 // directly without ever seeing the real API key.
 app.post("/api/session", async (req, res) => {
-  const { targetLanguage = "English", sourceLanguage = "", speak = false } = req.body || {};
+  const { targetLanguage = "English", sourceLanguage = "", speak = false, context } = req.body || {};
 
   // Pinning the transcription language stops short utterances from being
   // mis-detected as random languages.
   const sourceCode = LANGUAGE_CODES[sourceLanguage];
 
+  const instructions = [
+    interpreterInstructions(targetLanguage, sourceCode ? sourceLanguage : ""),
+    continuityInstructions(context),
+  ].filter(Boolean).join(" ");
+
   const sessionConfig = {
     session: {
       type: "realtime",
       model: REALTIME_MODEL,
-      instructions: interpreterInstructions(targetLanguage, sourceCode ? sourceLanguage : ""),
+      instructions,
       output_modalities: speak ? ["audio"] : ["text"],
       audio: {
         input: {
