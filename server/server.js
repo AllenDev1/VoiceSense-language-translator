@@ -90,11 +90,16 @@ app.post("/api/session", async (req, res) => {
             model: "gpt-4o-transcribe",
             ...(sourceCode ? { language: sourceCode } : {}),
           },
+          // Semantic VAD detects utterance boundaries from speech content, not
+          // volume — robust for quiet speakers AND boosted/noisy rooms, where
+          // an energy threshold can get stuck permanently "hearing speech".
           turn_detection: {
-            type: "server_vad",
-            // Lower threshold so quiet speakers still trigger speech detection
-            threshold: 0.3,
-            silence_duration_ms: 400,
+            type: "semantic_vad",
+            eagerness: "high",
+            // Must be explicit: without it the model transcribes speech but
+            // never produces a translation response.
+            create_response: true,
+            interrupt_response: true,
           },
         },
         output: {
