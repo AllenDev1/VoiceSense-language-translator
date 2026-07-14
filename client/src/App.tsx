@@ -56,15 +56,34 @@ function App() {
   const [micId, setMicId] = useState('')
   const [micLabel, setMicLabel] = useState('')
   const [noAudio, setNoAudio] = useState(false)
+  const [pinned, setPinned] = useState(true)
   const silentPolls = useRef(0)
 
   const audioRef = useRef<HTMLAudioElement>(null)
   const translatorRef = useRef<RealtimeTranslator | null>(null)
   const transcriptRef = useRef<HTMLDivElement>(null)
 
+  // Stick to the bottom as captions stream in — but only while the user hasn't
+  // scrolled up to read something. Instant (not smooth) scrolling: deltas arrive
+  // faster than a smooth animation can finish, so smooth never reaches bottom.
   useEffect(() => {
-    transcriptRef.current?.scrollTo({ top: transcriptRef.current.scrollHeight, behavior: 'smooth' })
-  }, [entries])
+    if (!pinned) return
+    const el = transcriptRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [entries, pinned])
+
+  const handleScroll = useCallback(() => {
+    const el = transcriptRef.current
+    if (!el) return
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    setPinned(distanceFromBottom < 60)
+  }, [])
+
+  const jumpToLatest = () => {
+    const el = transcriptRef.current
+    if (el) el.scrollTop = el.scrollHeight
+    setPinned(true)
+  }
 
   useEffect(() => () => translatorRef.current?.stop(), [])
 
@@ -260,7 +279,8 @@ function App() {
         </button>
       </div>
 
-      <div className="transcript" ref={transcriptRef}>
+      <div className="transcript-wrap">
+      <div className="transcript" ref={transcriptRef} onScroll={handleScroll}>
         {entries.length === 0 && status !== 'live' && (
           <div className="empty-state">
             <span className="empty-icon"><MicIcon size={26} /></span>
@@ -341,6 +361,13 @@ function App() {
             </div>
           </div>
         )}
+      </div>
+
+      {!pinned && entries.length > 0 && (
+        <button className="jump-latest" onClick={jumpToLatest}>
+          ↓ Jump to latest
+        </button>
+      )}
       </div>
 
       <footer>
