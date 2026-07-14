@@ -6,6 +6,8 @@ export interface StartOptions {
   sourceLanguage?: string
   speak: boolean
   deviceId?: string
+  /** Input gain multiplier for quiet speakers (1 = unchanged). Adjustable live via setBoost(). */
+  boost?: number
   onDelta: (id: string, kind: EntryKind, delta: string) => void
   onFinal: (id: string, kind: EntryKind, text?: string) => void
   onStatus: (status: SessionStatus, detail?: string) => void
@@ -90,8 +92,11 @@ export class RealtimeTranslator {
 
   private opts: StartOptions | null = null
   private mic: MediaStream | null = null
+  private processed: MediaStream | null = null
   private audioCtx: AudioContext | null = null
   private analyser: AnalyserNode | null = null
+  private gainNode: GainNode | null = null
+  private boost = 1.5
 
   private active: Managed | null = null
   private standby: Managed | null = null
@@ -118,22 +123,10 @@ export class RealtimeTranslator {
   async start(opts: StartOptions): Promise<void> {
     this.opts = opts
     this.stopping = false
+    this.boost = opts.boost ?? this.boost
     opts.onStatus('connecting')
     try {
-      this.mic = await navigator.mediaDevices.getUserMedia({
-        audio: opts.deviceId ? { deviceId: { exact: opts.deviceId } } : true,
-      })
-      const baseTrack = this.mic.getAudioTracks()[0]
-      if (baseTrack) baseTrack.onended = () => this.handleMicEnded()
-
-      // Tap the mic stream with an analyser so the UI can show a real level
-      // meter — the fastest way to spot "wrong input device" problems.
-      this.audioCtx = new AudioContext()
-      const source = this.audioCtx.createMediaStreamSource(this.mic)
-      this.analyser = this.audioCtx.createAnalyser()
-      this.analyser.fftSize = 256
-      source.connect(this.analyser)
-
+      await this.setupMic()
       this.active = await this.openConnection(true)
       opts.onStatus('live')
       this.scheduleRotation()
@@ -145,12 +138,71 @@ export class RealtimeTranslator {
   }
 
   /**
+   * Acquire the microphone and build the processing chain that helps quiet
+   * speakers get heard:
+   *
+   *   mic (AGC + noise suppression) → compressor → gain boost → WebRTC
+   *
+   * The compressor narrows the gap between loud and quiet voices; the gain
+   * node amplifies the result and is adjustable live via setBoost(). The
+   * level-meter analyser taps the boosted signal, so what the meter shows is
+   * what OpenAI actually receives.
+   */
+  private async setupMic(): Promise<void> {
+    const opts = this.opts
+    if (!opts) throw new Error('Not started')
+
+    this.audioCtx?.close().catch(() => {})
+
+    this.mic = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        ...(opts.deviceId ? { deviceId: { exact: opts.deviceId } } : {}),
+        autoGainControl: true,
+        noiseSuppression: true,
+        echoCancellation: true,
+      },
+    })
+    const rawTrack = this.mic.getAudioTracks()[0]
+    if (rawTrack) rawTrack.onended = () => this.handleMicEnded()
+
+    this.audioCtx = new AudioContext()
+    const source = this.audioCtx.createMediaStreamSource(this.mic)
+
+    const compressor = this.audioCtx.createDynamicsCompressor()
+    compressor.threshold.value = -35
+    compressor.knee.value = 20
+    compressor.ratio.value = 6
+    compressor.attack.value = 0.003
+    compressor.release.value = 0.25
+
+    this.gainNode = this.audioCtx.createGain()
+    this.gainNode.gain.value = this.boost
+
+    this.analyser = this.audioCtx.createAnalyser()
+    this.analyser.fftSize = 256
+
+    const destination = this.audioCtx.createMediaStreamDestination()
+    source.connect(compressor)
+    compressor.connect(this.gainNode)
+    this.gainNode.connect(destination)
+    this.gainNode.connect(this.analyser)
+
+    this.processed = destination.stream
+  }
+
+  /** Adjust the quiet-speaker boost live, mid-session. */
+  setBoost(multiplier: number): void {
+    this.boost = multiplier
+    if (this.gainNode) this.gainNode.gain.value = multiplier
+  }
+
+  /**
    * Open one fully-operational connection: token minted, WebRTC negotiated,
    * data channel open. Does not resolve before the connection is usable.
    */
   private async openConnection(inputEnabled: boolean): Promise<Managed> {
     const opts = this.opts
-    const baseTrack = this.mic?.getAudioTracks()[0]
+    const baseTrack = this.processed?.getAudioTracks()[0]
     if (!opts || !baseTrack) throw new Error('Not started')
 
     const abort = new AbortController()
@@ -429,14 +481,7 @@ export class RealtimeTranslator {
     if (this.stopping || !this.opts) return
     this.opts.onStatus('live', 'Microphone lost — recovering…')
     try {
-      this.mic = await navigator.mediaDevices.getUserMedia({
-        audio: this.opts.deviceId ? { deviceId: { exact: this.opts.deviceId } } : true,
-      })
-      const baseTrack = this.mic.getAudioTracks()[0]
-      if (baseTrack) baseTrack.onended = () => this.handleMicEnded()
-      if (this.audioCtx && this.analyser) {
-        this.audioCtx.createMediaStreamSource(this.mic).connect(this.analyser)
-      }
+      await this.setupMic()
       this.reconnect()
     } catch {
       this.opts.onStatus('error', 'Microphone unavailable — check the device and restart')
@@ -567,9 +612,11 @@ export class RealtimeTranslator {
     if (this.standby) { this.closeConn(this.standby); this.standby = null }
     this.mic?.getTracks().forEach((t) => { t.onended = null; t.stop() })
     this.mic = null
+    this.processed = null
     this.audioCtx?.close().catch(() => {})
     this.audioCtx = null
     this.analyser = null
+    this.gainNode = null
     this.audioEl.srcObject = null
   }
 }

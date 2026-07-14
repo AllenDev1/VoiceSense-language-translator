@@ -92,6 +92,8 @@ app.post("/api/session", async (req, res) => {
           },
           turn_detection: {
             type: "server_vad",
+            // Lower threshold so quiet speakers still trigger speech detection
+            threshold: 0.3,
             silence_duration_ms: 400,
           },
         },

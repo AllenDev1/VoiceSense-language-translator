@@ -97,6 +97,22 @@ class FakeAudioContext {
   createMediaStreamSource() {
     return { connect() {} }
   }
+  createDynamicsCompressor() {
+    return {
+      threshold: { value: 0 },
+      knee: { value: 0 },
+      ratio: { value: 0 },
+      attack: { value: 0 },
+      release: { value: 0 },
+      connect() {},
+    }
+  }
+  createGain() {
+    return { gain: { value: 1 }, connect() {} }
+  }
+  createMediaStreamDestination() {
+    return { stream: new FakeStream() }
+  }
   createAnalyser() {
     return {
       fftSize: 0,

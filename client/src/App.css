@@ -548,6 +548,27 @@ h1 {
   white-space: nowrap;
 }
 
+.boost {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+
+.boost input[type='range'] {
+  width: 90px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.boost-value {
+  color: var(--text-muted);
+  min-width: 30px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ---------- footer ---------- */
 
 footer {

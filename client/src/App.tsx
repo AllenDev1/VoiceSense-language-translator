@@ -51,6 +51,7 @@ function App() {
   const [statusDetail, setStatusDetail] = useState('')
   const [entries, setEntries] = useState<Entry[]>([])
   const [micLevel, setMicLevel] = useState(0)
+  const [boost, setBoost] = useState(1.5)
   const [mics, setMics] = useState<MediaDeviceInfo[]>([])
   const [micId, setMicId] = useState('')
   const [micLabel, setMicLabel] = useState('')
@@ -140,6 +141,7 @@ function App() {
         sourceLanguage,
         speak,
         deviceId: micId || undefined,
+        boost,
         onDelta: upsertDelta,
         onFinal: finalize,
         onStatus: handleStatus,
@@ -294,6 +296,22 @@ function App() {
                 />
               </div>
               {micLabel && <span className="mic-meter-label">{micLabel}</span>}
+              <label className="boost" title="Amplify quiet speakers">
+                <span>Boost</span>
+                <input
+                  type="range"
+                  min="1"
+                  max="3"
+                  step="0.1"
+                  value={boost}
+                  onChange={(e) => {
+                    const v = Number(e.target.value)
+                    setBoost(v)
+                    translatorRef.current?.setBoost(v)
+                  }}
+                />
+                <span className="boost-value">{boost.toFixed(1)}×</span>
+              </label>
             </div>
           </div>
         )}
